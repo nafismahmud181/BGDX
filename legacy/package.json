@@ -1,6 +1,7 @@
 {
   "scripts": {
-    "build": "node build-www.js && cap sync android"
+    "build": "npm --prefix app run build && cap sync android",
+    "build:legacy": "node build-www.js && cap sync android"
   },
   "dependencies": {
     "@capacitor/android": "^8.6.0",

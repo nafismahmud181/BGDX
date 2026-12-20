@@ -374,6 +374,21 @@ export default function Template({ v }) {
                         </div>
                       </>
                     ) : null}
+                    {v.isSheet ? (
+                      v.pwOpen ? (
+                        <div style={{ background: "var(--surf)", borderRadius: "22px", padding: "16px", display: "flex", flexDirection: "column", gap: "10px" }}>
+                          <span style={{ font: "500 11px 'Geist Mono',monospace", letterSpacing: ".08em", color: "var(--mute)" }}>{"NEW PASSWORD"}</span>
+                          <input type="password" value={v.pwNew ?? ''} onChange={v.onPwNew} placeholder="At least 10 characters, A–Z, a–z, 0–9" autoComplete="new-password" style={{ width: "100%", boxSizing: "border-box", height: "50px", borderRadius: "16px", border: "1px solid var(--line)", background: "var(--bg)", padding: "0 14px", font: "400 16px 'Geist',sans-serif", color: "var(--ink)", outline: "none" }} />
+                          {v.hasPwMsg ? <div style={{ font: "500 13px/1.4 'Geist',sans-serif", color: v.pwMsgColor }}>{v.pwMsg}</div> : null}
+                          <div style={{ display: "flex", gap: "8px" }}>
+                            <button onClick={v.pwCancel} style={{ flex: 1, height: "46px", borderRadius: "23px", border: "1px solid var(--line)", background: "transparent", color: "var(--ink)", font: "600 14px 'Geist',sans-serif", cursor: "pointer" }}>{"Cancel"}</button>
+                            <button onClick={v.pwSave} style={{ flex: 1, height: "46px", borderRadius: "23px", border: "none", background: "var(--ink)", color: "var(--bg)", font: "600 14px 'Geist',sans-serif", cursor: "pointer" }}>{v.pwBtn}</button>
+                          </div>
+                        </div>
+                      ) : (
+                        <button onClick={v.pwOpenFn} style={{ height: "56px", border: "none", borderRadius: "28px", background: "var(--surf)", color: "var(--ink)", font: "600 16px 'Geist',sans-serif", cursor: "pointer" }}>{"Change password"}</button>
+                      )
+                    ) : null}
                     {v.isAdmin && v.isSheet ? (
                       <button onClick={v.goPeople} style={{ height: "56px", border: "none", borderRadius: "28px", background: "var(--surf)", color: "var(--ink)", font: "600 16px 'Geist',sans-serif", cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", gap: "10px" }}>
                         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M16 19v-1a4 4 0 00-4-4H6a4 4 0 00-4 4v1M9 10a3 3 0 100-6 3 3 0 000 6zM22 19v-1a4 4 0 00-3-3.9M16 4.1a3 3 0 010 5.8" /></svg>

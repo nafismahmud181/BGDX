@@ -18,3 +18,4 @@ app/node_modules
 app/dist
 app/supabase/.temp
 .seed-test.json
+app/.firebase/

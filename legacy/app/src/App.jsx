@@ -167,6 +167,14 @@ export default class App extends React.Component {
       }
     } catch (e) {}
   }
+  async changePassword() {
+    const pw = this.state.pwNew || '';
+    if (pw.length < 10 || !/[a-z]/.test(pw) || !/[A-Z]/.test(pw) || !/\d/.test(pw)) { this.setState({ pwMsg: 'Use at least 10 characters with upper and lower case letters and a number.', pwOk: false }); return; }
+    this.setState({ pwBusy: true, pwMsg: '' });
+    const { error } = await supabase.auth.updateUser({ password: pw });
+    if (error) this.setState({ pwBusy: false, pwOk: false, pwMsg: /different/i.test(error.message) ? 'Pick a password you have not used here before.' : error.message });
+    else { this.setState({ pwBusy: false, pwOpen: false, pwNew: '' }); this.flash('Password changed'); }
+  }
   // ── People (admins create and manage accounts; the admin-users function enforces it server-side) ──
   goPeople() { this.setState(st => ({ prev: ['people', 'account'].includes(st.screen) ? st.prev : st.screen, screen: 'people', pErr: '', pMsg: '' }), () => this.loadPeople()); }
   async loadPeople() {
@@ -542,6 +550,10 @@ export default class App extends React.Component {
       syncColor, syncShort, syncText, meInitial: (this.me()[0] || 'B').toUpperCase(), isSheet,
       acctTitle: isSheet ? 'Connected' : 'Not connected', acctHost: (this.cfg && this.cfg.wsName) || 'None', acctMe: this.me(), acctPend: String(s.pend),
       syncNow: () => this.sync(),
+      pwOpen: !!s.pwOpen, pwNew: s.pwNew || '', onPwNew: e => this.setState({ pwNew: e.target.value, pwMsg: '' }),
+      hasPwMsg: !!s.pwMsg, pwMsg: s.pwMsg || '', pwMsgColor: s.pwOk ? '#12C79A' : '#FF2E63', pwBtn: s.pwBusy ? 'Saving…' : 'Save',
+      pwOpenFn: () => this.setState({ pwOpen: true, pwNew: '', pwMsg: '', pwOk: false }), pwCancel: () => this.setState({ pwOpen: false, pwNew: '', pwMsg: '' }),
+      pwSave: () => this.changePassword(),
       isPeople: scr === 'people' && admin, goPeople: () => this.goPeople(),
       peopleCount: s.people.length ? s.people.filter(p => p.active).length + ' active' : '',
       pName: s.pName, pUser: s.pUser, pPass: s.pPass, ownerNames: s.dOwners || [],

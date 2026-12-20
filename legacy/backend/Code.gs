@@ -15,12 +15,13 @@ var REQUIRED = ['AID', 'Title', 'Domain', 'Ownership', 'Status', 'Priority', 'Co
 var PLACED = { 'Checklist': 54, 'PR': 55, 'Branch': 56, 'Updated': 57, 'Updated By': 58 };
 
 // Bump on every change; open the /exec URL in a browser to see which version is live.
-var API_VERSION = '1.3 (push + inbox + closed alerts)';
+var API_VERSION = '2.0 (supabase sheet sync)';
 function doGet() { return out({ ok: true, msg: 'BGDX API is running', version: API_VERSION }); }
 
 function doPost(e) {
   try {
     var body = JSON.parse(e.postData.contents);
+    if (body.action === 'db_change') return out(applyDbChange(body)); // new app → sheet (from the database)
     var user = authUser(body.key);
     if (!user) return out({ ok: false, error: 'auth' });
     var who = user.name, admin = user.role === 'admin';
@@ -35,19 +36,24 @@ function doPost(e) {
     if (body.action === 'register' || body.action === 'unregister') {
       return out(deviceAction(body, actor, admin ? 'admin' : 'member'));
     }
-    var lock = LockService.getScriptLock(), events = [], result;
+    var lock = LockService.getScriptLock(), events = [], result, written = [];
     lock.waitLock(20000);
     try {
       var sh = ss().getSheetByName(SHEET_NAME);
       if (!sh) return out({ ok: false, error: 'Sheet tab "' + SHEET_NAME + '" not found' });
       var cols = headerMap(sh);
-      (body.ops || []).forEach(function (op) { if (op.op === 'upsert' && op.task) upsert(sh, cols, op.task, who, admin, owners, actor, events); });
+      (body.ops || []).forEach(function (op) {
+        if (op.op === 'upsert' && op.task && upsert(sh, cols, op.task, who, admin, owners, actor, events)) {
+          written.push(Object.assign({}, op.task, { upd: op.task.upd || Date.now(), updBy: who }));
+        }
+      });
       SpreadsheetApp.flush();
       var all = readAll(sh, cols);
       if (!admin) all = all.filter(function (t) { return t.owner === who; });
       result = { ok: true, who: who, role: admin ? 'admin' : 'member', owners: owners, tasks: all, inbox: readInbox(actor, admin) };
     } finally { lock.releaseLock(); }
     if (events.length) { try { notifyEvents(events, actor); } catch (err) { console.error('push failed: ' + err); } }
+    if (written.length && syncSecret()) { try { callSync({ action: 'edit', source: 'legacy', tasks: written }); } catch (err) { console.error('forward to database failed: ' + err); markPending(); } }
     return out(result);
   } catch (err) { return out({ ok: false, error: String(err) }); }
 }
@@ -126,7 +132,8 @@ function authUser(k) {
   return null;
 }
 
-function upsert(sh, cols, t, who, admin, owners, actor, events) {
+// Returns true when the row was written. fromSync: skip rows whose Updated already equals this version.
+function upsert(sh, cols, t, who, admin, owners, actor, events, fromSync) {
   if (!admin && owners.indexOf(t.owner) < 0) t.owner = who;
   var m = cols.map, last = sh.getLastRow(), row = -1, existing = null, before = null;
   if (last >= 2) {
@@ -137,6 +144,7 @@ function upsert(sh, cols, t, who, admin, owners, actor, events) {
     existing = sh.getRange(row, 1, 1, cols.width).getValues()[0];
     if (!admin && String(existing[m['ownership']]).trim() !== who) return; // not your task
     if ((Number(existing[m['updated']]) || 0) > (t.upd || 0)) return; // server copy is newer
+    if (fromSync && (Number(existing[m['updated']]) || 0) === (t.upd || 0)) return; // already this version
     before = existing.slice();
   } else { row = Math.max(last, 1) + 1; existing = new Array(cols.width).fill(''); }
   function set(n, v) { existing[m[n.toLowerCase()]] = v; }
@@ -146,6 +154,7 @@ function upsert(sh, cols, t, who, admin, owners, actor, events) {
   set('Note', t.notes || ''); set('Checklist', t.subs && t.subs.length ? JSON.stringify(t.subs) : ''); set('PR', t.pr || ''); set('Branch', t.branch || ''); set('Updated', t.upd || Date.now()); set('Updated By', who || '');
   sh.getRange(row, 1, 1, cols.width).setValues([existing]);
   if (events) collectEvents(events, before, t, m, actor);
+  return true;
 }
 
 // ONE-TIME: select "moveHelperColumns" in the editor and press Run.
@@ -362,4 +371,152 @@ function sendPush(msgs) {
     var sh = devicesSheet();
     readDevices().filter(function (d) { return dead.indexOf(d.token) >= 0; }).reverse().forEach(function (d) { sh.deleteRow(d.row); });
   }
+}
+
+// ───────────────────────── Supabase sheet sync (new BGDX app ⇄ this sheet) ─────────────────────────
+// Setup (once): Script property SYNC_SECRET = the secret from the BGDX admin, then run setupSync() from the editor.
+//   • App → sheet:  the database calls doPost({ action: 'db_change' }) and the row is written here.
+//   • Sheet → app:  onSheetEdit (installable trigger) sends edited rows to the database.
+//   • Every 10 min: reconcile() compares everything and fixes anything missed. The first run imports the sheet.
+var SUPABASE_SYNC_URL = 'https://tcggmvwplynvxspdrpwy.supabase.co/functions/v1/sheet-sync';
+
+function syncSecret() { return PropertiesService.getScriptProperties().getProperty('SYNC_SECRET'); }
+function markPending() { PropertiesService.getScriptProperties().setProperty('SYNC_PENDING', String(Date.now())); }
+
+function callSync(body) {
+  var payload = Object.assign({ secret: syncSecret() }, body);
+  var res = UrlFetchApp.fetch(SUPABASE_SYNC_URL, { method: 'post', contentType: 'application/json', payload: JSON.stringify(payload), muteHttpExceptions: true });
+  var j; try { j = JSON.parse(res.getContentText()); } catch (e) { throw new Error('Sync server error ' + res.getResponseCode()); }
+  if (!j.ok) throw new Error('Sync failed: ' + (j.error || res.getResponseCode()));
+  return j;
+}
+
+// One sheet row → task (rows without AID are included when they have a title, so new rows can be created).
+function rowToTask(r, m) {
+  function g(n) { var i = m[n.toLowerCase()]; return i === undefined ? '' : r[i]; }
+  var pri = PRIORITIES.indexOf(String(g('Priority')).trim()), status = String(g('Status')).trim(), cost = g('Tentative Cost');
+  var subs = []; try { subs = JSON.parse(g('Checklist') || '[]'); } catch (e) {}
+  return {
+    id: String(g('AID')).trim(), title: String(g('Title')), domain: String(g('Domain')).trim(), owner: String(g('Ownership')).trim(),
+    status: STATUSES.indexOf(status) >= 0 ? status : 'Backlog', pri: pri < 0 ? 4 : pri,
+    costReq: String(g('Cost Required?')).trim().toUpperCase() === 'YES', cost: typeof cost === 'number' ? cost : '',
+    due: iso(g('Due Date')), start: iso(g('Actual Start')), end: iso(g('Actual End')), notes: String(g('Note')), subs: subs,
+    pr: String(g('PR')), branch: String(g('Branch')), upd: Number(g('Updated')) || 0, updBy: String(g('Updated By'))
+  };
+}
+
+function dbRowToTask(r) {
+  return {
+    id: r.aid, title: r.title || '', domain: r.domain || '', owner: r.owner || '', status: r.status || 'Backlog', pri: r.priority == null ? 4 : r.priority,
+    costReq: !!r.cost_required, cost: r.cost == null ? '' : Number(r.cost), due: r.due || '', start: r.start_date || '', end: r.end_date || '',
+    notes: r.notes || '', subs: r.checklist || [], pr: r.pr || '', branch: r.branch || '', upd: Date.parse(r.updated_at) || Date.now(), updBy: r.updated_by || 'App'
+  };
+}
+
+// Database → sheet (called by the database for every change made in the new app).
+function applyDbChange(body) {
+  var secret = syncSecret();
+  if (!secret || body.secret !== secret) return { ok: false, error: 'auth' };
+  var lock = LockService.getScriptLock();
+  lock.waitLock(25000);
+  try {
+    var sh = ss().getSheetByName(SHEET_NAME), cols = headerMap(sh), m = cols.map, r = body.task || {};
+    if (body.op === 'DELETE') {
+      var last = sh.getLastRow();
+      if (last >= 2) {
+        var ids = sh.getRange(2, m['aid'] + 1, last - 1, 1).getValues();
+        for (var i = ids.length - 1; i >= 0; i--) if (String(ids[i][0]).trim() === r.aid) sh.deleteRow(i + 2);
+      }
+      return { ok: true };
+    }
+    var t = dbRowToTask(r);
+    upsert(sh, cols, t, t.updBy, true, [], '', null, true);
+    return { ok: true };
+  } finally { lock.releaseLock(); }
+}
+
+// Sheet → database: installable "On edit" trigger (created by setupSync). Only fires for edits made by people.
+function onSheetEdit(e) {
+  if (!syncSecret() || !e || !e.range) return;
+  var sh = e.range.getSheet();
+  if (sh.getName() !== SHEET_NAME) return;
+  var r0 = Math.max(2, e.range.getRow()), r1 = e.range.getLastRow();
+  if (r1 < r0) return;
+  var lock = LockService.getScriptLock();
+  lock.waitLock(25000);
+  try {
+    var cols = headerMap(sh), m = cols.map;
+    var c0 = e.range.getColumn(), c1 = e.range.getLastColumn(), helper = [m['updated'] + 1, m['updated by'] + 1];
+    if (c0 === c1 && helper.indexOf(c0) >= 0) return; // someone edited the Updated columns only
+    var now = Date.now(), rows = sh.getRange(r0, 1, r1 - r0 + 1, cols.width).getValues(), tasks = [];
+    rows.forEach(function (row, i) {
+      var t = rowToTask(row, m);
+      if (!t.id && !t.title.trim()) return;
+      t.upd = now; t.updBy = 'Sheet'; t.ref = r0 + i;
+      sh.getRange(r0 + i, m['updated'] + 1).setValue(now);
+      sh.getRange(r0 + i, m['updated by'] + 1).setValue('Sheet');
+      tasks.push(t);
+    });
+    if (!tasks.length) return;
+    var res;
+    try { res = callSync({ action: 'edit', source: 'sheet', tasks: tasks }); } catch (err) { console.error(err); markPending(); return; }
+    if (res.readOnly) { // sheet is a read-only copy: put the app's version back
+      (res.tasks || []).forEach(function (t) { t.upd = Date.now() + 1; upsert(sh, cols, t, t.updBy, true, [], '', null); });
+      SpreadsheetApp.getActive() && ss().toast('This sheet is read-only. Edit tasks in the BGDX app.', 'BGDX', 6);
+      return;
+    }
+    (res.results || []).forEach(function (x) {
+      if (!x.ref || !x.aid) return;
+      var cell = sh.getRange(x.ref, m['aid'] + 1);
+      if (!String(cell.getValue()).trim()) cell.setValue(x.aid);
+    });
+  } finally { lock.releaseLock(); }
+}
+
+// Full two-way comparison. Runs every 10 minutes; the first run imports the whole sheet into the database.
+function reconcile() {
+  if (!syncSecret()) return;
+  var sh = ss().getSheetByName(SHEET_NAME), cols = headerMap(sh), m = cols.map, last = sh.getLastRow(), tasks = [];
+  if (last >= 2) {
+    sh.getRange(2, 1, last - 1, cols.width).getValues().forEach(function (row, i) {
+      var t = rowToTask(row, m);
+      if (!t.id && !t.title.trim()) return;
+      if (!t.upd) t.upd = 1; // never-synced rows: oldest possible, so the database version wins if both exist
+      t.ref = i + 2; tasks.push(t);
+    });
+  }
+  var res = callSync({ action: 'reconcile', owners: dataOwners(), tasks: tasks });
+  var lock = LockService.getScriptLock();
+  lock.waitLock(25000);
+  try {
+    (res.results || []).forEach(function (x) {
+      if (!x.ref || !x.aid) return;
+      var cell = sh.getRange(Number(x.ref), m['aid'] + 1);
+      if (!String(cell.getValue()).trim()) cell.setValue(x.aid);
+    });
+    var wrote = 0;
+    (res.tasks || []).forEach(function (t) { if (upsert(sh, cols, t, t.updBy || 'App', true, [], '', null, true)) wrote++; });
+    PropertiesService.getScriptProperties().deleteProperty('SYNC_PENDING');
+    Logger.log('Reconcile: ' + tasks.length + ' sheet rows sent, ' + wrote + ' rows updated from the app (' + res.mode + ').');
+  } finally { lock.releaseLock(); }
+}
+
+// ONE-TIME: add Script property SYNC_SECRET, then select "setupSync" and press Run.
+function setupSync() {
+  if (!syncSecret()) throw new Error('Add the Script property SYNC_SECRET first (Project Settings > Script properties).');
+  var ping = callSync({ action: 'ping' });
+  Logger.log('Connected to BGDX workspace "' + ping.workspace + '" (' + ping.mode + ')');
+  ScriptApp.getProjectTriggers().forEach(function (tr) {
+    var f = tr.getHandlerFunction(); if (f === 'onSheetEdit' || f === 'reconcile') ScriptApp.deleteTrigger(tr);
+  });
+  ScriptApp.newTrigger('onSheetEdit').forSpreadsheet(ss()).onEdit().create();
+  ScriptApp.newTrigger('reconcile').timeBased().everyMinutes(10).create();
+  reconcile();
+  Logger.log('Sync is on: sheet edits go to the app instantly, app changes come back instantly, full check every 10 minutes.');
+}
+
+// After everyone uses the new app: removes the old app's daily reminder so people don't get two.
+function retireOldReminder() {
+  ScriptApp.getProjectTriggers().forEach(function (tr) { if (tr.getHandlerFunction() === 'dailyReminder') ScriptApp.deleteTrigger(tr); });
+  Logger.log('Old daily reminder removed. The new app sends its own at 9:00.');
 }

@@ -1,7 +1,7 @@
 {
   "appId": "com.bgdmart.bgdx",
   "appName": "BGDX",
-  "webDir": "www",
+  "webDir": "app/dist",
   "plugins": {
     "PushNotifications": {
       "presentationOptions": [

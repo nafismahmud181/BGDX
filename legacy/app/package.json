@@ -8,7 +8,8 @@
     "build": "vite build",
     "preview": "vite preview",
     "convert": "node tools/convert-template.mjs",
-    "test:db": "node supabase/tests/rls.test.mjs && node supabase/tests/admin-users.test.mjs"
+    "test:db": "node supabase/tests/rls.test.mjs && node supabase/tests/admin-users.test.mjs && node supabase/tests/pipeline.test.mjs && node supabase/tests/codegs-bridge.test.mjs",
+    "deploy": "vite build && firebase deploy --only hosting"
   },
   "dependencies": {
     "@supabase/supabase-js": "2.45.4",
